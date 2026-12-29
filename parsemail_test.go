@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"mime"
+	"mime/quotedprintable"
 	"net/mail"
 	"strings"
 	"testing"
@@ -1191,6 +1192,129 @@ PGRpdiBkaXI9Imx0ciI+PGRpdj5UaGlzIGlzIGEgcmVjZWlwdC48L2Rpdj48ZGl2Pjxicj48L2Rp
 dj48ZGl2Pjxicj48YnI+PC9kaXY+PC9kaXY+
 ------=_Part_746216_364383494.1698130589208--
 `
+
+const inlineFileHeaders = "From: sender@example.com\nTo: receiver@example.com\nSubject: Inline file\n" +
+	"Date: Fri, 21 Nov 1997 09:55:06 -0600\nMessage-ID: <1234@local.machine.example>\nMIME-Version: 1.0\n"
+
+// TestParseInlineFiles verifies that a file without a filename is kept, whatever its transfer
+// encoding and the multipart it is in. Regression test for PROV-5500.
+func TestParseInlineFiles(t *testing.T) {
+	// Bytes that quoted-printable has to escape: JPEG magic, CRLF and "="
+	want := []byte("\xff\xd8\xff\xe0\x00\x10JFIF\r\n=\x00\x80\xff\xd9")
+
+	var qp bytes.Buffer
+	w := quotedprintable.NewWriter(&qp)
+	w.Binary = true
+	if _, err := w.Write(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	asQuotedPrintable := "Content-Transfer-Encoding: quoted-printable\n\n" + qp.String() + "\n"
+	asBase64 := "Content-Transfer-Encoding: base64\n\n" + base64.StdEncoding.EncodeToString(want) + "\n"
+
+	const bodies = "--alt\nContent-Type: text/plain\n\nHello\n--alt\nContent-Type: text/html\n\n<p>Hello</p>\n"
+	const alternative = "Content-Type: multipart/alternative; boundary=alt\n\n" + bodies + "--alt--\n"
+	inRelated := func(part string) string {
+		return "Content-Type: multipart/related; boundary=rel\n\n--rel\n" + alternative + "--rel\n" + part + "--rel--\n"
+	}
+	inAlternative := func(part string) string {
+		return "Content-Type: multipart/alternative; boundary=alt\n\n" + bodies + "--alt\n" + part + "--alt--\n"
+	}
+	inMixed := func(part string) string {
+		return "Content-Type: multipart/mixed; boundary=mix\n\n--mix\n" + alternative + "--mix\n" + part + "--mix--\n"
+	}
+
+	const image = "Content-Type: image/jpeg\nContent-ID: <logo>\n"
+	const imageWithoutID = "Content-Type: image/jpeg\n"
+	const pdf = "Content-Type: application/pdf; name=\"report.pdf\"\nContent-ID: <report>\n"
+
+	cases := map[string]struct {
+		mail       string
+		attachment *Attachment // expected attachment, an embedded file with CID "logo" is expected when nil
+	}{
+		"base64 image in related":               {mail: inRelated(image + asBase64)},
+		"quoted-printable image in related":     {mail: inRelated(image + asQuotedPrintable)},
+		"base64 image in alternative":           {mail: inAlternative(image + asBase64)},
+		"quoted-printable image in alternative": {mail: inAlternative(image + asQuotedPrintable)},
+		"base64 image in mixed":                 {mail: inMixed(image + asBase64)},
+		"quoted-printable image in mixed":       {mail: inMixed(image + asQuotedPrintable)},
+		"image without content id in mixed":     {mail: inMixed(imageWithoutID + asBase64), attachment: &Attachment{ContentType: "image/jpeg"}},
+		"pdf with content id in mixed":          {mail: inMixed(pdf + asBase64), attachment: &Attachment{ContentType: "application/pdf", Filename: "report.pdf"}},
+		"quoted-printable pdf with id in mixed": {mail: inMixed(pdf + asQuotedPrintable), attachment: &Attachment{ContentType: "application/pdf", Filename: "report.pdf"}},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			e, err := Parse(strings.NewReader(inlineFileHeaders + tc.mail))
+			if err != nil {
+				t.Fatalf("Parse returned error: %v", err)
+			}
+			if e.TextBody != "Hello" || e.HTMLBody != "<p>Hello</p>" {
+				t.Errorf("bodies = %q, %q", e.TextBody, e.HTMLBody)
+			}
+
+			var data io.Reader
+			if tc.attachment != nil {
+				if len(e.Attachments) != 1 || len(e.EmbeddedFiles) != 0 {
+					t.Fatalf("got %d attachments and %d embedded files, want 1 and 0", len(e.Attachments), len(e.EmbeddedFiles))
+				}
+				at := e.Attachments[0]
+				if at.Filename != tc.attachment.Filename || at.ContentType != tc.attachment.ContentType {
+					t.Errorf("attachment = %q (%s), want %q (%s)", at.Filename, at.ContentType, tc.attachment.Filename, tc.attachment.ContentType)
+				}
+				data = at.Data
+			} else {
+				if len(e.Attachments) != 0 || len(e.EmbeddedFiles) != 1 {
+					t.Fatalf("got %d attachments and %d embedded files, want 0 and 1", len(e.Attachments), len(e.EmbeddedFiles))
+				}
+				ef := e.EmbeddedFiles[0]
+				if ef.CID != "logo" || ef.ContentType != "image/jpeg" {
+					t.Errorf("embedded file = %q (%s), want \"logo\" (image/jpeg)", ef.CID, ef.ContentType)
+				}
+				data = ef.Data
+			}
+
+			got, err := io.ReadAll(data)
+			if err != nil {
+				t.Fatalf("ReadAll returned error: %v", err)
+			}
+			if !bytes.Equal(got, want) {
+				t.Errorf("data = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestParseUnknownNestedMultipart verifies that an unsupported multipart is an error, not a file
+// with the raw parts in it.
+func TestParseUnknownNestedMultipart(t *testing.T) {
+	for _, parent := range []string{"mixed", "related", "alternative"} {
+		t.Run(parent, func(t *testing.T) {
+			_, err := Parse(strings.NewReader(inlineFileHeaders +
+				"Content-Type: multipart/" + parent + "; boundary=outer\n\n" +
+				"--outer\nContent-Type: multipart/unknown; boundary=inner\n\n" +
+				"--inner\nContent-Type: text/plain\n\nHello\n--inner--\n--outer--\n"))
+			if err == nil || !strings.Contains(err.Error(), "multipart/unknown") {
+				t.Errorf("error = %v, want an error about multipart/unknown", err)
+			}
+		})
+	}
+}
+
+func TestParseNestedMixedKeepsHTMLBody(t *testing.T) {
+	e, err := Parse(strings.NewReader(inlineFileHeaders +
+		"Content-Type: multipart/mixed; boundary=outer\n\n" +
+		"--outer\nContent-Type: multipart/mixed; boundary=inner\n\n" +
+		"--inner\nContent-Type: text/html\n\n<p>Hello</p>\n--inner--\n--outer--\n"))
+	if err != nil {
+		t.Fatalf("Parse returned error: %v", err)
+	}
+	if e.HTMLBody != "<p>Hello</p>" {
+		t.Errorf("HTMLBody = %q, want %q", e.HTMLBody, "<p>Hello</p>")
+	}
+}
 
 // TestDecodeContentBase64Padding verifies decodeContent handles base64 payloads
 // with missing padding ("=") and embedded whitespace, as produced by some mail

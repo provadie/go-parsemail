@@ -15,6 +15,8 @@ import (
 	"time"
 )
 
+const contentTypeImagePrefix = "image/"
+const contentTypeMultipartPrefix = "multipart/"
 const contentTypeMultipartSigned = "multipart/signed"
 const contentTypeMultipartMixed = "multipart/mixed"
 const contentTypeMultipartAlternative = "multipart/alternative"
@@ -420,7 +422,7 @@ func (parser mailParser) parseMultipartMixed(msg io.Reader, boundary string, dep
 				return textBody, htmlBody, attachments, embeddedFiles, textBodies, htmlBodies, err
 			}
 			textBody += tb
-			hb += hb
+			htmlBody += hb
 			attachments = append(attachments, ats...)
 			embeddedFiles = append(embeddedFiles, efs...)
 			textBodies = append(textBodies, tbs...)
@@ -471,8 +473,20 @@ func (parser mailParser) parseMultipartMixed(msg io.Reader, boundary string, dep
 				}
 			}
 			attachments = append(attachments, at)
-		} else {
+		} else if strings.HasPrefix(contentType, contentTypeMultipartPrefix) {
 			return textBody, htmlBody, attachments, embeddedFiles, textBodies, htmlBodies, fmt.Errorf("Unknown multipart/mixed nested mime type: %s", contentType)
+		} else if isInlineImage(part) {
+			ef, err := parser.decodeEmbeddedFile(part)
+			if err != nil {
+				return textBody, htmlBody, attachments, embeddedFiles, textBodies, htmlBodies, err
+			}
+			embeddedFiles = append(embeddedFiles, ef)
+		} else {
+			at, err := parser.decodeAttachment(part)
+			if err != nil {
+				return textBody, htmlBody, attachments, embeddedFiles, textBodies, htmlBodies, err
+			}
+			attachments = append(attachments, at)
 		}
 	}
 
@@ -505,8 +519,18 @@ func (parser mailParser) decodeHeaderMime(header mail.Header) (mail.Header, erro
 	return parsedHeader, nil
 }
 
+// isEmbeddedFile reports whether a non-text part of a multipart/related or multipart/alternative
+// is an embedded file. The transfer encoding alone does not tell for an image: multipart.Reader.NextPart
+// decodes quoted-printable parts itself and removes their Content-Transfer-Encoding header.
 func isEmbeddedFile(part *Part) bool {
-	return part.contentTransferEncoding != ""
+	return part.contentTransferEncoding != "" || strings.HasPrefix(part.contentType, contentTypeImagePrefix)
+}
+
+// isInlineImage reports whether a part of a multipart/mixed is an image that the HTML body can
+// reference by its Content-ID. Other files with a Content-ID are attachments, because a reader
+// only sees an embedded file when the HTML body references it.
+func isInlineImage(part *Part) bool {
+	return strings.HasPrefix(part.contentType, contentTypeImagePrefix) && part.Header.Get("Content-Id") != ""
 }
 
 func (parser mailParser) decodeEmbeddedFile(part *Part) (ef EmbeddedFile, err error) {
